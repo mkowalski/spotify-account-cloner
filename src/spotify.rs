@@ -444,7 +444,10 @@ impl Destination for Spotify {
     }
 
     fn save(&mut self, uri: &str) -> Result<bool> {
-        let request = self.client.put(self.url("me/library", &[("uris", uri)]));
+        let request = self
+            .client
+            .put(self.url("me/library", &[("uris", uri)]))
+            .header(reqwest::header::CONTENT_LENGTH, "0");
         match self.send(request, "PUT /v1/me/library") {
             Ok(_) => Ok(true),
             Err(error) if has_status(&error, &[StatusCode::BAD_REQUEST, StatusCode::NOT_FOUND]) => {

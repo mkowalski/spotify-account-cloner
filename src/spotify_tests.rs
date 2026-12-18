@@ -155,6 +155,22 @@ fn follows_cursor_pages_and_keeps_episode_types_on_subsequent_pages() {
 }
 
 #[test]
+fn library_save_includes_length_for_empty_put() {
+    let (mut api, thread) = mock(|server, _| {
+        let request = expect(server, "PUT", "/v1/me/library?uris=spotify%3Aalbum%3AAlbum");
+        let has_empty_length = request
+            .headers()
+            .iter()
+            .any(|header| header.field.equiv("Content-Length") && header.value.as_str() == "0");
+        request
+            .respond(Response::empty(if has_empty_length { 200 } else { 411 }))
+            .unwrap();
+    });
+    assert!(api.save("spotify:album:Album").unwrap());
+    thread.join().unwrap();
+}
+
+#[test]
 fn library_and_playlist_writes_use_current_endpoints() {
     let (mut api, thread) = mock(|server, _| {
         reply(
