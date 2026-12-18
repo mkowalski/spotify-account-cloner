@@ -38,6 +38,8 @@ On the apply run, authorize both accounts again and check the displayed source a
 
 `--follow-user <spotify-user-id>` adds a known contact to migrate; repeat it for more than one. Spotify can write user follows but exposes no public endpoint to enumerate all the source's followed users. `--covers <directory>` uploads original JPEGs you supply for owned playlists. Name them `<source-playlist-id>.jpg` using the IDs in the preview; Spotify caps the base64 payload at 256 KiB (192 KiB of raw JPEG data). The API does not reliably distinguish original cover uploads from generated artwork, so the tool does not repost artwork served from Spotify URLs.
 
+To copy only newly discovered owned playlists, use `--playlists-only --apply` with the original state directory. This skips library saves and playlists already recorded as complete; it does not update earlier copies or recognize copies made outside the journal. An existing journal is required for this mode.
+
 ## What transfers
 
 | Source | Destination |

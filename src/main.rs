@@ -26,6 +26,10 @@ struct Options {
     #[arg(long)]
     apply: bool,
 
+    /// Only copy owned playlists, skipping library saves and recorded copies.
+    #[arg(long, conflicts_with = "follow_user")]
+    playlists_only: bool,
+
     /// Private local directory for the account-pair journal; reuse it on retries.
     #[arg(long, default_value = ".spotify-migrate")]
     state_dir: PathBuf,
@@ -60,6 +64,10 @@ fn identify(role: &str, account: &Account) {
     );
 }
 
+fn select_playlists_only(snapshot: &mut Snapshot) {
+    snapshot.library.clear();
+}
+
 fn print_preview(snapshot: &Snapshot) {
     let mut counts = BTreeMap::new();
     for uri in &snapshot.library {
@@ -90,6 +98,10 @@ fn run(options: Options) -> Result<ExitCode> {
     ensure!(
         !options.client_id.trim().is_empty(),
         "provide a Spotify app client ID"
+    );
+    ensure!(
+        !options.playlists_only || !options.apply || options.state_dir.join("state.json").is_file(),
+        "existing migration state is required for --playlists-only --apply"
     );
     let client = http_client()?;
     let source_session = authorize(
@@ -122,7 +134,10 @@ fn run(options: Options) -> Result<ExitCode> {
     identify("Destination", &destination_account);
     check_accounts(&source_account.account_id, &destination_account.account_id)?;
 
-    let snapshot = source.snapshot(&source_account, &options.follow_user)?;
+    let mut snapshot = source.snapshot(&source_account, &options.follow_user)?;
+    if options.playlists_only {
+        select_playlists_only(&mut snapshot);
+    }
     if let Some(covers) = options.covers {
         destination.load_covers(&covers, &snapshot.playlists)?;
     }
@@ -139,11 +154,19 @@ fn run(options: Options) -> Result<ExitCode> {
         println!("Cancelled. No Spotify data was changed.");
         return Ok(ExitCode::SUCCESS);
     }
-    let mut journal = Journal::open(
-        &options.state_dir,
-        &source_account.account_id,
-        &destination_account.account_id,
-    )?;
+    let mut journal = if options.playlists_only {
+        Journal::open_existing(
+            &options.state_dir,
+            &source_account.account_id,
+            &destination_account.account_id,
+        )?
+    } else {
+        Journal::open(
+            &options.state_dir,
+            &source_account.account_id,
+            &destination_account.account_id,
+        )?
+    };
     if let Some(id) = options.retry_pending_create {
         ensure!(
             snapshot.playlists.iter().any(|playlist| playlist.id == id),
@@ -171,5 +194,32 @@ fn main() -> ExitCode {
             eprintln!("Error: {error:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spotify_migrate::migrate::Playlist;
+
+    #[test]
+    fn playlists_only_removes_library_saves_but_keeps_owned_playlists() {
+        let mut snapshot = Snapshot {
+            library: vec!["spotify:album:one".into(), "spotify:playlist:two".into()],
+            playlists: vec![Playlist {
+                id: "owned".into(),
+                name: "Owned".into(),
+                description: None,
+                public: false,
+                collaborative: false,
+                items: vec!["spotify:track:one".into()],
+            }],
+            warnings: vec![],
+        };
+        select_playlists_only(&mut snapshot);
+        assert!(snapshot.library.is_empty());
+        assert_eq!(snapshot.playlists.len(), 1);
+        assert_eq!(snapshot.playlists[0].id, "owned");
+        assert_eq!(snapshot.playlists[0].items, ["spotify:track:one"]);
     }
 }

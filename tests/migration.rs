@@ -13,6 +13,7 @@ struct Fake {
     saved: HashSet<String>,
     saves: Vec<String>,
     copies: HashMap<String, Vec<String>>,
+    creates: usize,
     marker: Option<String>,
     finalized: bool,
     lost_create_reply: bool,
@@ -51,6 +52,7 @@ impl Destination for Fake {
             return Err(anyhow::anyhow!("quota exceeded").context(CreateRejected));
         }
         assert!(self.marker.is_none(), "duplicate playlist creation");
+        self.creates += 1;
         self.marker = Some(marker.into());
         self.copies.insert("copy".into(), Vec::new());
         if self.lost_create_reply {
@@ -138,6 +140,38 @@ fn library_order_uses_instants() {
 fn rejects_same_account() {
     assert!(check_accounts("same", "same").is_err());
     assert!(check_accounts("source", "destination").is_ok());
+}
+
+#[test]
+fn previously_copied_playlists_are_skipped_when_new_ones_are_added() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut api = Fake::default();
+    let old = playlist(vec!["spotify:track:old".into()]);
+    assert_eq!(apply(&old, &mut api, &mut reopen(&dir)).unwrap().copied, 1);
+
+    let mut both = playlist(vec!["spotify:track:old".into()]);
+    let mut new = playlist(vec!["spotify:track:new".into()])
+        .playlists
+        .remove(0);
+    new.id = "new".into();
+    both.playlists.push(new);
+    assert_eq!(apply(&both, &mut api, &mut reopen(&dir)).unwrap().copied, 1);
+    assert_eq!(api.creates, 2);
+    assert_eq!(apply(&both, &mut api, &mut reopen(&dir)).unwrap().copied, 0);
+    assert_eq!(api.creates, 2);
+}
+
+#[test]
+fn existing_journal_is_required_for_playlist_only_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = Journal::open_existing(dir.path(), "source", "destination")
+        .err()
+        .expect("a missing journal must not be created");
+    assert!(format!("{error:#}").contains("existing migration state"));
+    assert!(!dir.path().join("state.json").exists());
+
+    drop(reopen(&dir));
+    assert!(Journal::open_existing(dir.path(), "source", "destination").is_ok());
 }
 
 #[test]

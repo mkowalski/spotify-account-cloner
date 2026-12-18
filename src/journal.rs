@@ -49,7 +49,20 @@ pub struct Journal {
 }
 
 impl Journal {
+    pub fn open_existing(directory: &Path, source: &str, destination: &str) -> Result<Self> {
+        Self::open_inner(directory, source, destination, true)
+    }
+
     pub fn open(directory: &Path, source: &str, destination: &str) -> Result<Self> {
+        Self::open_inner(directory, source, destination, false)
+    }
+
+    fn open_inner(
+        directory: &Path,
+        source: &str,
+        destination: &str,
+        require_existing: bool,
+    ) -> Result<Self> {
         crate::migrate::check_accounts(source, destination)?;
         let mut builder = DirBuilder::new();
         builder.recursive(true);
@@ -70,6 +83,9 @@ impl Journal {
         let path = directory.join("state.json");
         let state = match File::open(path) {
             Ok(file) => serde_json::from_reader(file).context("read migration state")?,
+            Err(error) if error.kind() == ErrorKind::NotFound && require_existing => {
+                anyhow::bail!("existing migration state is required")
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => State {
                 version: 1,
                 source: source.into(),
