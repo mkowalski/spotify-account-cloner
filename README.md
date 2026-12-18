@@ -34,7 +34,17 @@ cargo run --locked --                 # read-only inventory
 cargo run --locked -- --apply         # confirm, then copy
 ```
 
-On the apply run, authorize both accounts again and check the displayed source and destination IDs before typing `yes`. The CLI keeps OAuth tokens in memory, so every run starts with a new sign-in.
+Check the displayed source and destination IDs before typing `yes` on apply runs. By default, OAuth tokens stay in memory and each run starts with a new sign-in.
+
+On Unix, add `--cache-oauth` to skip signing in again on later runs:
+
+```sh
+cargo run --locked -- --apply --cache-oauth
+```
+
+Use the same `--state-dir`, Spotify client ID, and flag on subsequent runs. The first run still opens the browser for each account. The cache keeps source and destination credentials separate, and the destination has separate entries for preview, apply, and apply with cover uploads. Spotify can revoke refresh tokens; if it rejects one as invalid, the CLI asks for browser authorization again. Apply still requires account confirmation.
+
+Only refresh tokens are saved, in owner-only files under `<state-dir>/oauth/` (`.spotify-migrate/oauth/` by default). These tokens are **not encrypted** and can grant access to your accounts. Use a trusted local state directory; do not share, sync, or commit the cache. To forget cached logins, delete the `oauth/` subdirectory while the CLI is stopped, leaving `state.json` intact. To revoke access at Spotify as well, remove the app from each account's Spotify apps page.
 
 `--follow-user <spotify-user-id>` adds a known contact to migrate; repeat it for more than one. Spotify can write user follows but exposes no public endpoint to enumerate all the source's followed users. `--covers <directory>` uploads original JPEGs you supply for owned playlists. Name them `<source-playlist-id>.jpg` using the IDs in the preview; Spotify caps the base64 payload at 256 KiB (192 KiB of raw JPEG data). The API does not reliably distinguish original cover uploads from generated artwork, so the tool does not repost artwork served from Spotify URLs.
 

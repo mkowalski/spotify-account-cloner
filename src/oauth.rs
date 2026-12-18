@@ -1,4 +1,6 @@
 use crate::http_trace::{HttpTrace, Traffic};
+pub use crate::oauth_cache::OAuthCache;
+use crate::oauth_cache::Slot;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::blocking::Client;
@@ -100,6 +102,8 @@ pub struct Session {
     access_token: String,
     refresh_token: String,
     refresh_at: Instant,
+    scopes: Vec<String>,
+    slot: Option<Slot>,
 }
 
 impl Session {
@@ -111,20 +115,32 @@ impl Session {
     }
 
     pub(crate) fn refresh(&mut self, client: &Client, trace: &HttpTrace) -> Result<()> {
+        self.refresh_from(client, trace, TOKEN)
+    }
+
+    fn refresh_from(&mut self, client: &Client, trace: &HttpTrace, endpoint: &str) -> Result<()> {
         let token = request_token(
             client,
             trace,
+            endpoint,
             &[
                 ("grant_type", "refresh_token"),
                 ("refresh_token", &self.refresh_token),
                 ("client_id", &self.client_id),
             ],
         )?;
+        if let Some(granted) = &token.scope {
+            check_scopes(granted, self.scopes.iter().map(String::as_str))?;
+        }
+        let refresh_at = refresh_at(token.expires_in)?;
+        if let Some(rotated) = token.refresh_token {
+            if let Some(slot) = &self.slot {
+                slot.save(&rotated)?;
+            }
+            self.refresh_token = rotated;
+        }
         self.access_token = token.access_token;
-        self.refresh_token = token
-            .refresh_token
-            .unwrap_or_else(|| std::mem::take(&mut self.refresh_token));
-        self.refresh_at = refresh_at(token.expires_in)?;
+        self.refresh_at = refresh_at;
         Ok(())
     }
 }
@@ -135,16 +151,88 @@ fn refresh_at(expires_in: u64) -> Result<Instant> {
         .context("Spotify issued an invalid token lifetime")
 }
 
-fn request_token(client: &Client, trace: &HttpTrace, form: &[(&str, &str)]) -> Result<Token> {
+#[derive(Debug)]
+struct InvalidGrant;
+
+impl std::fmt::Display for InvalidGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Spotify rejected the OAuth grant (invalid_grant)")
+    }
+}
+
+impl std::error::Error for InvalidGrant {}
+
+fn request_token(
+    client: &Client,
+    trace: &HttpTrace,
+    endpoint: &str,
+    form: &[(&str, &str)],
+) -> Result<Token> {
     let response = trace
-        .send(client.post(TOKEN).form(form), Traffic::OAuth)
+        .send(client.post(endpoint).form(form), Traffic::OAuth)
         .context("Spotify token request failed")?;
+    if response.status() == reqwest::StatusCode::BAD_REQUEST {
+        #[derive(Deserialize)]
+        struct OAuthError {
+            error: String,
+        }
+        if response
+            .json::<OAuthError>()
+            .is_ok_and(|error| error.error == "invalid_grant")
+        {
+            return Err(InvalidGrant.into());
+        }
+        bail!("Spotify token endpoint returned HTTP 400 Bad Request");
+    }
     ensure!(
         response.status().is_success(),
         "Spotify token endpoint returned HTTP {}",
         response.status()
     );
-    response.json().context("invalid Spotify token response")
+    response
+        .json()
+        .map_err(|_| anyhow::anyhow!("invalid Spotify token response"))
+}
+
+fn check_scopes<'a>(granted: &str, scopes: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    for scope in scopes {
+        ensure!(
+            granted.split_ascii_whitespace().any(|value| value == scope),
+            "Spotify did not grant required scope {scope}"
+        );
+    }
+    Ok(())
+}
+
+fn resume_cached(
+    client: &Client,
+    trace: &HttpTrace,
+    endpoint: &str,
+    client_id: &str,
+    scopes: &[&str],
+    slot: Slot,
+) -> Result<Option<Session>> {
+    let Some(refresh_token) = slot.load()? else {
+        return Ok(None);
+    };
+    let mut session = Session {
+        client_id: client_id.into(),
+        access_token: String::new(),
+        refresh_token,
+        refresh_at: Instant::now(),
+        scopes: scopes.iter().map(|scope| (*scope).into()).collect(),
+        slot: Some(slot),
+    };
+    match session.refresh_from(client, trace, endpoint) {
+        Ok(()) => Ok(Some(session)),
+        Err(error) if error.is::<InvalidGrant>() => {
+            if let Some(slot) = session.slot {
+                slot.clear()?;
+            }
+            Ok(None)
+        }
+        Err(error) => Err(error).context("refresh cached Spotify authorization"),
+    }
 }
 
 pub fn authorize(
@@ -165,6 +253,34 @@ pub fn authorize_traced(
     scopes: &[&str],
     trace: &HttpTrace,
 ) -> Result<Session> {
+    authorize_with_cache(client, client_id, port, role, scopes, trace, None)
+}
+
+pub fn authorize_with_cache(
+    client: &Client,
+    client_id: &str,
+    port: u16,
+    role: &str,
+    scopes: &[&str],
+    trace: &HttpTrace,
+    cache: Option<&OAuthCache>,
+) -> Result<Session> {
+    let slot = if let Some(cache) = cache {
+        if let Some(session) = resume_cached(
+            client,
+            trace,
+            TOKEN,
+            client_id,
+            scopes,
+            cache.slot(client_id, role, scopes),
+        )? {
+            eprintln!("Reused cached Spotify authorization for {role}.");
+            return Ok(session);
+        }
+        Some(cache.slot(client_id, role, scopes))
+    } else {
+        None
+    };
     let host = format!("127.0.0.1:{port}");
     let redirect = format!("http://{host}{CALLBACK}");
     let server =
@@ -211,6 +327,7 @@ pub fn authorize_traced(
     let token = request_token(
         client,
         trace,
+        TOKEN,
         &[
             ("grant_type", "authorization_code"),
             ("client_id", client_id),
@@ -219,22 +336,24 @@ pub fn authorize_traced(
             ("code_verifier", &verifier),
         ],
     )?;
-    let granted = token.scope.as_deref().unwrap_or_default();
-    for scope in scopes {
-        ensure!(
-            granted
-                .split_ascii_whitespace()
-                .any(|value| value == *scope),
-            "Spotify did not grant required scope {scope} for {role}"
-        );
+    check_scopes(
+        token.scope.as_deref().unwrap_or_default(),
+        scopes.iter().copied(),
+    )?;
+    let refresh_token = token
+        .refresh_token
+        .context("Spotify did not issue a refresh token")?;
+    let refresh_at = refresh_at(token.expires_in)?;
+    if let Some(slot) = &slot {
+        slot.save(&refresh_token)?;
     }
     Ok(Session {
         client_id: client_id.into(),
         access_token: token.access_token,
-        refresh_token: token
-            .refresh_token
-            .context("Spotify did not issue a refresh token")?,
-        refresh_at: refresh_at(token.expires_in)?,
+        refresh_token,
+        refresh_at,
+        scopes: scopes.iter().map(|scope| (*scope).into()).collect(),
+        slot,
     })
 }
 
@@ -245,6 +364,8 @@ pub(crate) fn test_session() -> Session {
         access_token: "fixture-token".into(),
         refresh_token: "fixture-refresh".into(),
         refresh_at: Instant::now() + Duration::from_secs(600),
+        scopes: Vec::new(),
+        slot: None,
     }
 }
 

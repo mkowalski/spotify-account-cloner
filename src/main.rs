@@ -7,7 +7,7 @@ use spotify_migrate::{
     http_trace::HttpTrace,
     journal::Journal,
     migrate::{Snapshot, apply_audited, check_accounts, retry_pending_create},
-    oauth::{authorize_traced, http_client},
+    oauth::{OAuthCache, authorize_with_cache, http_client},
     spotify::{Account, READ_SCOPES, Spotify, WRITE_SCOPES, valid_user_id},
 };
 use std::{collections::BTreeMap, io, path::PathBuf, process::ExitCode};
@@ -41,6 +41,10 @@ struct Options {
     /// Private local directory for the account-pair journal; reuse it on retries.
     #[arg(long, default_value = ".spotify-migrate")]
     state_dir: PathBuf,
+
+    /// Reuse Spotify authorization via private refresh-token files in the state directory.
+    #[arg(long)]
+    cache_oauth: bool,
 
     /// Retry one uncertain creation after verifying the staging copy is absent.
     #[arg(long, requires = "apply")]
@@ -154,14 +158,19 @@ fn run_with_audit(options: Options, audit: &mut Audit, trace: &HttpTrace) -> Res
         None => None,
     };
     let client = http_client()?;
+    let cache = options
+        .cache_oauth
+        .then(|| OAuthCache::open(&options.state_dir))
+        .transpose()?;
     let source_trace = trace.for_account("source");
-    let source_session = authorize_traced(
+    let source_session = authorize_with_cache(
         &client,
         &options.client_id,
         options.port,
         "SOURCE",
         READ_SCOPES,
         &source_trace,
+        cache.as_ref(),
     )
     .context("authorize source account")?;
     let mut source =
@@ -195,13 +204,14 @@ fn run_with_audit(options: Options, audit: &mut Audit, trace: &HttpTrace) -> Res
         }
     }
     let destination_trace = trace.for_account("destination");
-    let session = authorize_traced(
+    let session = authorize_with_cache(
         &client,
         &options.client_id,
         options.port,
         "DESTINATION",
         &scopes,
         &destination_trace,
+        cache.as_ref(),
     )
     .context("authorize destination account")?;
     let mut destination = Spotify::personal(client, session).with_http_trace(destination_trace);
