@@ -1,3 +1,4 @@
+use crate::http_trace::{HttpTrace, Traffic};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::blocking::Client;
@@ -102,16 +103,17 @@ pub struct Session {
 }
 
 impl Session {
-    pub(crate) fn access(&mut self, client: &Client) -> Result<&str> {
+    pub(crate) fn access(&mut self, client: &Client, trace: &HttpTrace) -> Result<&str> {
         if self.refresh_at <= Instant::now() {
-            self.refresh(client)?;
+            self.refresh(client, trace)?;
         }
         Ok(&self.access_token)
     }
 
-    pub(crate) fn refresh(&mut self, client: &Client) -> Result<()> {
+    pub(crate) fn refresh(&mut self, client: &Client, trace: &HttpTrace) -> Result<()> {
         let token = request_token(
             client,
+            trace,
             &[
                 ("grant_type", "refresh_token"),
                 ("refresh_token", &self.refresh_token),
@@ -133,22 +135,16 @@ fn refresh_at(expires_in: u64) -> Result<Instant> {
         .context("Spotify issued an invalid token lifetime")
 }
 
-fn request_token(client: &Client, form: &[(&str, &str)]) -> Result<Token> {
-    let response = client
-        .post(TOKEN)
-        .form(form)
-        .send()
-        .map_err(|error| error.without_url())
+fn request_token(client: &Client, trace: &HttpTrace, form: &[(&str, &str)]) -> Result<Token> {
+    let response = trace
+        .send(client.post(TOKEN).form(form), Traffic::OAuth)
         .context("Spotify token request failed")?;
     ensure!(
         response.status().is_success(),
         "Spotify token endpoint returned HTTP {}",
         response.status()
     );
-    response
-        .json()
-        .map_err(|error| error.without_url())
-        .context("invalid Spotify token response")
+    response.json().context("invalid Spotify token response")
 }
 
 pub fn authorize(
@@ -157,6 +153,17 @@ pub fn authorize(
     port: u16,
     role: &str,
     scopes: &[&str],
+) -> Result<Session> {
+    authorize_traced(client, client_id, port, role, scopes, &HttpTrace::default())
+}
+
+pub fn authorize_traced(
+    client: &Client,
+    client_id: &str,
+    port: u16,
+    role: &str,
+    scopes: &[&str],
+    trace: &HttpTrace,
 ) -> Result<Session> {
     let host = format!("127.0.0.1:{port}");
     let redirect = format!("http://{host}{CALLBACK}");
@@ -203,6 +210,7 @@ pub fn authorize(
 
     let token = request_token(
         client,
+        trace,
         &[
             ("grant_type", "authorization_code"),
             ("client_id", client_id),

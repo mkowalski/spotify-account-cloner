@@ -209,7 +209,7 @@ fn library_and_playlist_writes_use_current_endpoints() {
 
 #[test]
 fn rate_limit_retries_only_after_definitive_rejection() {
-    let (mut api, thread) = mock(|server, _| {
+    let (api, thread) = mock(|server, _| {
         expect(server, "POST", "/v1/me/playlists")
             .respond(
                 Response::empty(429).with_header(Header::from_bytes("Retry-After", "0").unwrap()),
@@ -220,8 +220,41 @@ fn rate_limit_retries_only_after_definitive_rejection() {
             json!({"id":"created"}),
         );
     });
+    let directory = tempfile::tempdir().unwrap();
+    let (_audit, audit_path) = crate::audit::Audit::start(directory.path()).unwrap();
+    let (trace, path) = HttpTrace::start(&audit_path).unwrap();
+    let mut api = api.with_http_trace(trace.for_account("destination"));
     assert_eq!(api.create_staging("staging").unwrap(), "created");
     thread.join().unwrap();
+    let dump = std::fs::read_to_string(path).unwrap();
+    assert!(!dump.contains("fixture-token"));
+    let events: Vec<Value> = dump
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 4);
+    for (index, pair) in events.as_chunks::<2>().0.iter().enumerate() {
+        let request = &pair[0]["details"];
+        let response = &pair[1]["details"];
+        assert_eq!(pair[0]["event"], "http_request");
+        assert_eq!(pair[1]["event"], "http_response");
+        assert_eq!(request["id"], index + 1);
+        assert_eq!(request["id"], response["id"]);
+        assert_eq!(request["account"], "destination");
+        assert_eq!(request["method"], "POST");
+        assert!(
+            request["url"]
+                .as_str()
+                .unwrap()
+                .ends_with("/v1/me/playlists")
+        );
+        let body: Value = serde_json::from_str(request["body"]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["name"], "staging");
+    }
+    assert_eq!(events[1]["details"]["status"], 429);
+    assert_eq!(events[1]["details"]["body"]["text"], "");
+    assert_eq!(events[3]["details"]["status"], 200);
+    assert_eq!(events[3]["details"]["body"]["text"], r#"{"id":"created"}"#);
 }
 
 #[test]

@@ -82,7 +82,11 @@ jq -c 'select(.event == "library_item") | .details' .spotify-migrate/audit/run-X
 
 Use the actual filename printed by the CLI. The audit records the account pair and candidate inventory, save outcomes (`already_present`, `added`, `rejected`, or `unconfirmed`), staging and playlist progress, acknowledged append batches, and the run’s final outcome. Playlist appends list the URIs and offset, including repeated tracks. An attempted write without an acknowledgement is not proof of success or failure. If the process is killed, the last line may be incomplete and there may be no final event; use the same journal to resume.
 
-The files are local and private; they may contain account IDs, playlist names and listening preferences. Keep them outside shared folders and version control. `state.json` remains the recovery journal, and audits do not reconstruct earlier runs.
+Each `--apply` also prints a matching `run-XXXXXX.http.jsonl` path in the same directory. The trace starts before source authorization and covers both accounts, including pre-confirmation reads, source export requests, writes, and retry attempts. Preview and export-only invocations do not create a trace. Reads served from a saved export or checkpoint do not generate HTTP events.
+
+Match each `http_request` to its `http_response` or `http_error` by `details.id`. Requests include the account role, method and URL; responses include the status. The trace records application-visible headers and bodies, not raw network traffic. Body bytes are stored as `text` when valid UTF-8 and `base64` otherwise. Authorization and cookie headers are redacted; OAuth exchanges record only metadata, never token payloads or browser callback URLs. A request without an outcome does not prove that Spotify did or did not receive it. A response with `body_complete: false` records only the bytes read before a failure.
+
+The files are local and private, but the trace can be large and may contain account profile data, playlists, cover uploads, and listening preferences. Keep them outside shared folders and version control. `state.json` remains the recovery journal, and audits do not reconstruct earlier runs.
 
 ## Restarting after an interruption
 

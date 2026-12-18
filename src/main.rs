@@ -4,9 +4,10 @@ use serde_json::json;
 use spotify_migrate::{
     audit::Audit,
     export::{SourceExport, check_new_path},
+    http_trace::HttpTrace,
     journal::Journal,
     migrate::{Snapshot, apply_audited, check_accounts, retry_pending_create},
-    oauth::{authorize, http_client},
+    oauth::{authorize_traced, http_client},
     spotify::{Account, READ_SCOPES, Spotify, WRITE_SCOPES, valid_user_id},
 };
 use std::{collections::BTreeMap, io, path::PathBuf, process::ExitCode};
@@ -102,14 +103,23 @@ fn print_preview(snapshot: &Snapshot) {
 }
 
 fn run(options: Options) -> Result<ExitCode> {
-    let mut audit = if options.apply {
+    let (mut audit, audit_path) = if options.apply {
         let (audit, path) = Audit::start(&options.state_dir)?;
         eprintln!("Run audit: {}", path.display());
-        audit
+        (audit, Some(path))
     } else {
-        Audit::default()
+        (Audit::default(), None)
     };
-    let result = run_with_audit(options, &mut audit);
+    let result = (|| {
+        let trace = if let Some(path) = audit_path {
+            let (trace, path) = HttpTrace::start(&path)?;
+            eprintln!("HTTP trace: {}", path.display());
+            trace
+        } else {
+            HttpTrace::default()
+        };
+        run_with_audit(options, &mut audit, &trace)
+    })();
     if let Err(error) = &result {
         // The CLI prints the full error chain; the audit records its safe
         // contextual summary, without OAuth responses or callback URLs.
@@ -120,7 +130,7 @@ fn run(options: Options) -> Result<ExitCode> {
     result
 }
 
-fn run_with_audit(options: Options, audit: &mut Audit) -> Result<ExitCode> {
+fn run_with_audit(options: Options, audit: &mut Audit, trace: &HttpTrace) -> Result<ExitCode> {
     ensure!(
         !options.client_id.trim().is_empty(),
         "provide a Spotify app client ID"
@@ -144,15 +154,18 @@ fn run_with_audit(options: Options, audit: &mut Audit) -> Result<ExitCode> {
         None => None,
     };
     let client = http_client()?;
-    let source_session = authorize(
+    let source_trace = trace.for_account("source");
+    let source_session = authorize_traced(
         &client,
         &options.client_id,
         options.port,
         "SOURCE",
         READ_SCOPES,
+        &source_trace,
     )
     .context("authorize source account")?;
-    let mut source = Spotify::personal(client.clone(), source_session);
+    let mut source =
+        Spotify::personal(client.clone(), source_session).with_http_trace(source_trace);
     let source_account = source.account()?;
     identify("Source", &source_account);
     let export = if let Some(path) = &options.export_source {
@@ -181,15 +194,17 @@ fn run_with_audit(options: Options, audit: &mut Audit) -> Result<ExitCode> {
             scopes.push("ugc-image-upload");
         }
     }
-    let session = authorize(
+    let destination_trace = trace.for_account("destination");
+    let session = authorize_traced(
         &client,
         &options.client_id,
         options.port,
         "DESTINATION",
         &scopes,
+        &destination_trace,
     )
     .context("authorize destination account")?;
-    let mut destination = Spotify::personal(client, session);
+    let mut destination = Spotify::personal(client, session).with_http_trace(destination_trace);
     let destination_account = destination.account()?;
     identify("Destination", &destination_account);
     audit.record(

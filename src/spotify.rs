@@ -1,5 +1,6 @@
 use crate::{
     export::{ExportCheckpoint, ExportPlaylist, SourceExport},
+    http_trace::{HttpTrace, TracedResponse, Traffic},
     migrate::{CreateRejected, Destination, Entry, Playlist, Snapshot, library_order},
     oauth::Session,
 };
@@ -7,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{
     Method, StatusCode,
-    blocking::{Client, RequestBuilder, Response},
+    blocking::{Client, RequestBuilder},
     header::RETRY_AFTER,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -115,6 +116,7 @@ pub struct Spotify {
     base: Url,
     covers: HashMap<String, String>,
     checkpoint: Option<ExportCheckpoint>,
+    trace: HttpTrace,
 }
 
 impl Spotify {
@@ -133,7 +135,13 @@ impl Spotify {
             base,
             covers: HashMap::new(),
             checkpoint: None,
+            trace: HttpTrace::default(),
         }
+    }
+
+    pub fn with_http_trace(mut self, trace: HttpTrace) -> Self {
+        self.trace = trace;
+        self
     }
 
     fn url(&self, endpoint: &str, params: &[(&str, &str)]) -> Url {
@@ -144,23 +152,24 @@ impl Spotify {
         url
     }
 
-    fn send(&mut self, request: RequestBuilder, operation: &str) -> Result<Response> {
+    fn send(&mut self, request: RequestBuilder, operation: &str) -> Result<TracedResponse> {
         let mut refreshed = false;
         let mut rate_retries = 0;
         loop {
-            let response = request
+            let request = request
                 .try_clone()
                 .context("clone Spotify request")?
-                .bearer_auth(self.session.access(&self.client)?)
-                .send()
-                .map_err(|error| error.without_url())
+                .bearer_auth(self.session.access(&self.client, &self.trace)?);
+            let response = self
+                .trace
+                .send(request, Traffic::WebApi)
                 .with_context(|| operation.to_owned())?;
             let status = response.status();
             if status.is_success() {
                 return Ok(response);
             }
             if status == StatusCode::UNAUTHORIZED && !refreshed {
-                self.session.refresh(&self.client)?;
+                self.session.refresh(&self.client, &self.trace)?;
                 refreshed = true;
                 continue;
             }
@@ -177,7 +186,7 @@ impl Spotify {
                     .and_then(|value| value.to_str().ok())
                     .and_then(|value| value.parse().ok());
                 let mut body = Vec::new();
-                // Only inspect a small error body. Never log response contents.
+                // Only inspect a small error body to decide whether to retry.
                 if response.take(8192).read_to_end(&mut body).is_err() {
                     return Err(error).context("could not read Spotify rate-limit response");
                 }
@@ -207,7 +216,6 @@ impl Spotify {
         }
         self.send(request, &operation)?
             .json()
-            .map_err(|error| error.without_url())
             .with_context(|| format!("decode {operation}"))
     }
 
