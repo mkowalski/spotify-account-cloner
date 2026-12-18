@@ -1,6 +1,10 @@
-use crate::journal::{CopyState, Journal};
+use crate::{
+    audit::Audit,
+    journal::{CopyState, Journal},
+};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, FixedOffset};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
@@ -113,32 +117,70 @@ pub fn apply(
     api: &mut impl Destination,
     journal: &mut Journal,
 ) -> Result<Report> {
+    apply_audited(snapshot, api, journal, &mut Audit::default())
+}
+
+pub fn apply_audited(
+    snapshot: &Snapshot,
+    api: &mut impl Destination,
+    journal: &mut Journal,
+    audit: &mut Audit,
+) -> Result<Report> {
     let mut report = Report::default();
     for batch in snapshot.library.chunks(40) {
-        let present = api.contains(batch).context("check destination library")?;
-        ensure!(
-            batch.len() == present.len(),
-            "Spotify returned an incomplete membership check"
-        );
-        for (uri, present) in batch.iter().zip(present) {
-            if !present {
-                // One request per URI avoids relying on ordering inside a bulk save.
-                if api.save(uri).with_context(|| format!("save {uri}"))? {
-                    report.saved += 1;
-                } else {
-                    let issue = format!("destination rejected {uri}");
-                    eprintln!("Skipped: {issue}");
-                    report.warnings.push(issue);
-                }
+        let present = match api.contains(batch) {
+            Ok(present) if present.len() == batch.len() => present,
+            response => {
+                let error = response.err().unwrap_or_else(|| {
+                    anyhow::anyhow!("Spotify returned an incomplete membership check")
+                });
+                audit.record(
+                    "library_check_failed",
+                    json!({"uris": batch, "error": error.to_string()}),
+                )?;
+                return Err(error).context("check destination library");
             }
+        };
+        for (uri, present) in batch.iter().zip(present) {
+            let status = if present {
+                "already_present"
+            } else {
+                // One request per URI avoids relying on ordering inside a bulk save.
+                audit.record("library_save_started", json!({"uri": uri}))?;
+                match api.save(uri) {
+                    Ok(true) => {
+                        report.saved += 1;
+                        "added"
+                    }
+                    Ok(false) => {
+                        let issue = format!("destination rejected {uri}");
+                        eprintln!("Skipped: {issue}");
+                        report.warnings.push(issue);
+                        "rejected"
+                    }
+                    Err(error) => {
+                        audit.record("library_item", json!({"uri": uri, "status": "unconfirmed", "error": error.to_string()}))?;
+                        return Err(error).with_context(|| format!("save {uri}"));
+                    }
+                }
+            };
+            audit.record("library_item", json!({"uri": uri, "status": status}))?;
         }
     }
 
     for playlist in &snapshot.playlists {
-        if copy_playlist(playlist, api, journal, &mut report.warnings).with_context(|| {
-            format!("copy source playlist {:?} ({})", playlist.name, playlist.id)
-        })? {
-            report.copied += 1;
+        let result = copy_playlist(playlist, api, journal, &mut report.warnings, audit)
+            .with_context(|| format!("copy source playlist {:?} ({})", playlist.name, playlist.id));
+        match result {
+            Ok(true) => report.copied += 1,
+            Ok(false) => {}
+            Err(error) => {
+                audit.record(
+                    "playlist_failed",
+                    json!({"source_id": playlist.id, "error": format!("{error:#}")}),
+                )?;
+                return Err(error);
+            }
         }
     }
     Ok(report)
@@ -149,10 +191,17 @@ fn copy_playlist(
     api: &mut impl Destination,
     journal: &mut Journal,
     warnings: &mut Vec<String>,
+    audit: &mut Audit,
 ) -> Result<bool> {
     let source_digest = item_digest(&playlist.items);
     let (id, checkpoint) = match journal.get(&playlist.id) {
-        Some(CopyState::Complete { .. }) => return Ok(false),
+        Some(CopyState::Complete { id }) => {
+            audit.record(
+                "playlist_already_complete",
+                json!({"source_id": playlist.id, "destination_id": id}),
+            )?;
+            return Ok(false);
+        }
         Some(CopyState::Staging { id }) => {
             require_listed(api, &id)?;
             (id, None)
@@ -179,15 +228,24 @@ fn copy_playlist(
                 source_items == playlist.items && api.read_items(&id)? == observed_items,
                 "items changed since verifying destination copy {id}"
             );
-            return finish_copy(playlist, api, journal, id, &observed_items, warnings);
+            return finish_copy(playlist, api, journal, id, &observed_items, warnings, audit);
         }
         phase => {
             let id = if let Some(CopyState::Creating { marker }) = phase {
-                api.find_staging(&marker)?.with_context(|| {
+                let id = api.find_staging(&marker)?.with_context(|| {
                     format!("prior create outcome unknown; no private staging playlist named {marker:?} was found; see --retry-pending-create in README")
-                })?
+                })?;
+                audit.record(
+                    "playlist_staging_recovered",
+                    json!({"source_id": playlist.id, "destination_id": id, "marker": marker}),
+                )?;
+                id
             } else {
                 let marker = format!("Migration staging {}", crate::oauth::random_string::<18>()?);
+                audit.record(
+                    "playlist_create_started",
+                    json!({"source_id": playlist.id, "marker": marker}),
+                )?;
                 journal.record(
                     &playlist.id,
                     CopyState::Creating {
@@ -195,9 +253,16 @@ fn copy_playlist(
                     },
                 )?;
                 match api.create_staging(&marker) {
-                    Ok(id) => id,
+                    Ok(id) => {
+                        audit.record("playlist_created", json!({"source_id": playlist.id, "destination_id": id, "marker": marker}))?;
+                        id
+                    }
                     Err(error) if error.downcast_ref::<CreateRejected>().is_some() => {
                         journal.forget_creating(&playlist.id)?;
+                        audit.record(
+                            "playlist_create_rejected",
+                            json!({"source_id": playlist.id, "error": error.to_string()}),
+                        )?;
                         return Err(error);
                     }
                     Err(error) => return Err(error).context(format!("staging name: {marker:?}")),
@@ -220,9 +285,19 @@ fn copy_playlist(
             "destination copy {id} is not an exact prefix of the source and has no matching checkpoint; no items were overwritten"
         );
     }
+    audit.record(
+        "playlist_prefix_verified",
+        json!({"source_id": playlist.id, "destination_id": id, "count": existing.len()}),
+    )?;
     let mut last_revision = None;
     let mut count = existing.len();
     for batch in playlist.items[existing.len()..].chunks(100) {
+        audit.record(
+            "playlist_append_started",
+            json!({
+                "source_id": playlist.id, "destination_id": id, "offset": count, "uris": batch
+            }),
+        )?;
         let revision = api.append(&id, batch)?;
         count += batch.len();
         journal.record(
@@ -234,6 +309,9 @@ fn copy_playlist(
                 revision: revision.clone(),
             },
         )?;
+        audit.record("playlist_append_acknowledged", json!({
+            "source_id": playlist.id, "destination_id": id, "offset": count - batch.len(), "count": batch.len(), "revision": revision
+        }))?;
         last_revision = Some(revision);
     }
     let observed = if let Some(revision) = last_revision {
@@ -264,7 +342,7 @@ fn copy_playlist(
             },
         )?;
     }
-    finish_copy(playlist, api, journal, id, &observed, warnings)
+    finish_copy(playlist, api, journal, id, &observed, warnings, audit)
 }
 
 fn item_digest(items: &[String]) -> String {
@@ -291,6 +369,7 @@ fn finish_copy(
     id: String,
     observed: &[Option<String>],
     warnings: &mut Vec<String>,
+    audit: &mut Audit,
 ) -> Result<bool> {
     let differing = observed
         .iter()
@@ -305,8 +384,16 @@ fn finish_copy(
         eprintln!("Notice: {notice}");
         warnings.push(notice);
     }
+    audit.record(
+        "playlist_finalize_started",
+        json!({"source_id": playlist.id, "destination_id": id, "different_item_count": differing}),
+    )?;
     api.finish(&id, playlist)?;
-    journal.record(&playlist.id, CopyState::Complete { id })?;
+    journal.record(&playlist.id, CopyState::Complete { id: id.clone() })?;
+    audit.record(
+        "playlist_complete",
+        json!({"source_id": playlist.id, "destination_id": id, "different_item_count": differing}),
+    )?;
     Ok(true)
 }
 

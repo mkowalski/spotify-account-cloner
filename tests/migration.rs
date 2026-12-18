@@ -1,9 +1,11 @@
 use anyhow::{Result, bail};
+use serde_json::{Value, json};
 use spotify_migrate::{
+    audit::Audit,
     journal::Journal,
     migrate::{
-        CreateRejected, Destination, Entry, Playlist, Snapshot, apply, check_accounts,
-        library_order, retry_pending_create,
+        CreateRejected, Destination, Entry, Playlist, Snapshot, apply, apply_audited,
+        check_accounts, library_order, retry_pending_create,
     },
 };
 use std::collections::{HashMap, HashSet};
@@ -26,6 +28,7 @@ struct Fake {
     reject_second_batch: bool,
     reject_finish: bool,
     staging_removed: bool,
+    rejected_save: Option<String>,
 }
 
 impl Destination for Fake {
@@ -34,6 +37,9 @@ impl Destination for Fake {
     }
 
     fn save(&mut self, uri: &str) -> Result<bool> {
+        if self.rejected_save.as_deref() == Some(uri) {
+            return Ok(false);
+        }
         self.saved.insert(uri.into());
         self.saves.push(uri.into());
         Ok(true)
@@ -123,6 +129,104 @@ fn playlist(items: Vec<String>) -> Snapshot {
 
 fn reopen(dir: &tempfile::TempDir) -> Journal {
     Journal::open(dir.path(), "source", "destination").unwrap()
+}
+
+fn audit_events(path: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn audit_records_existing_added_and_rejected_items_for_this_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = reopen(&dir);
+    let (mut audit, path) = Audit::start(dir.path()).unwrap();
+    let mut api = Fake {
+        saved: HashSet::from(["spotify:track:Existing".into()]),
+        rejected_save: Some("spotify:episode:Unavailable".into()),
+        ..Fake::default()
+    };
+    let snapshot = Snapshot {
+        library: vec![
+            "spotify:track:Existing".into(),
+            "spotify:artist:New".into(),
+            "spotify:episode:Unavailable".into(),
+        ],
+        ..Snapshot::default()
+    };
+    apply_audited(&snapshot, &mut api, &mut journal, &mut audit).unwrap();
+    let events = audit_events(&path);
+    let outcomes: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"] == "library_item")
+        .map(|event| event["details"].clone())
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            json!({"uri":"spotify:track:Existing","status":"already_present"}),
+            json!({"uri":"spotify:artist:New","status":"added"}),
+            json!({"uri":"spotify:episode:Unavailable","status":"rejected"}),
+        ]
+    );
+    let (mut second, second_path) = Audit::start(dir.path()).unwrap();
+    assert_ne!(path, second_path);
+    apply_audited(&snapshot, &mut api, &mut journal, &mut second).unwrap();
+    assert!(
+        audit_events(&second_path)
+            .iter()
+            .any(|event| event["details"]
+                == json!({"uri":"spotify:artist:New","status":"already_present"}))
+    );
+    assert_eq!(audit_events(&path), events);
+}
+
+#[test]
+fn audit_keeps_an_unacknowledged_append_distinct_from_a_completed_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut api = Fake {
+        lost_append_reply: true,
+        ..Fake::default()
+    };
+    let snapshot = playlist(vec!["spotify:track:A".into()]);
+    let (mut audit, path) = Audit::start(dir.path()).unwrap();
+    assert!(apply_audited(&snapshot, &mut api, &mut reopen(&dir), &mut audit).is_err());
+    let events = audit_events(&path);
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"] == "playlist_append_started"
+                && event["details"]["uris"] == json!(["spotify:track:A"]))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"] == "playlist_failed")
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["event"] == "playlist_append_acknowledged"
+                || event["event"] == "playlist_complete")
+    );
+    api.lost_append_reply = false;
+    let (mut retry, retry_path) = Audit::start(dir.path()).unwrap();
+    apply_audited(&snapshot, &mut api, &mut reopen(&dir), &mut retry).unwrap();
+    let retried = audit_events(&retry_path);
+    assert!(
+        retried
+            .iter()
+            .any(|event| event["event"] == "playlist_complete"
+                && event["details"]["destination_id"] == "copy")
+    );
+    assert!(
+        !retried
+            .iter()
+            .any(|event| event["event"] == "playlist_append_started")
+    );
 }
 
 #[test]

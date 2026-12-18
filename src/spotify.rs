@@ -1,4 +1,5 @@
 use crate::{
+    export::{ExportCheckpoint, ExportPlaylist, SourceExport},
     migrate::{CreateRejected, Destination, Entry, Playlist, Snapshot, library_order},
     oauth::Session,
 };
@@ -9,15 +10,15 @@ use reqwest::{
     blocking::{Client, RequestBuilder, Response},
     header::RETRY_AFTER,
 };
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io::{ErrorKind, Read},
     path::Path,
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use url::Url;
 
@@ -35,8 +36,15 @@ pub const WRITE_SCOPES: &[&str] = &[
 ];
 const API: &str = "https://api.spotify.com/v1/";
 const PLAYLIST_PARAMS: &[(&str, &str)] = &[("additional_types", "episode")];
+const SAVED_COLLECTIONS: &[(&str, &str, &str)] = &[
+    ("track", "me/tracks", "saved_tracks"),
+    ("album", "me/albums", "saved_albums"),
+    ("episode", "me/episodes", "saved_episodes"),
+    ("show", "me/shows", "saved_shows"),
+    ("audiobook", "me/audiobooks", "saved_audiobooks"),
+];
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Account {
     pub account_id: String,
     pub id: String,
@@ -106,6 +114,7 @@ pub struct Spotify {
     session: Session,
     base: Url,
     covers: HashMap<String, String>,
+    checkpoint: Option<ExportCheckpoint>,
 }
 
 impl Spotify {
@@ -123,6 +132,7 @@ impl Spotify {
             session,
             base,
             covers: HashMap::new(),
+            checkpoint: None,
         }
     }
 
@@ -221,23 +231,35 @@ impl Spotify {
                 visited.insert(url.clone()),
                 "Spotify pagination loop at {expected_path}"
             );
-            let page = if let Some(key) = envelope {
-                let mut value: Value = self.json(Method::GET, url, None)?;
-                serde_json::from_value::<Page<T>>(value[key].take())
-                    .with_context(|| format!("decode Spotify {key} page"))?
-            } else {
-                self.json(Method::GET, url, None)?
+            let key = url.as_str();
+            let cached = self
+                .checkpoint
+                .as_ref()
+                .map(|cache| cache.get::<Value>(key))
+                .transpose()?
+                .flatten();
+            let from_cache = cached.is_some();
+            let value: Value = match cached {
+                Some(value) => value,
+                None => self.json(Method::GET, url.clone(), None)?,
             };
+            let body = envelope.map_or(&value, |name| &value[name]);
+            let page = Page::<T>::deserialize(body)
+                .with_context(|| format!("decode Spotify page at {expected_path}"))?;
+            let next = page
+                .next
+                .map(|next| {
+                    let next = Url::parse(&next)
+                        .map_err(|_| anyhow::anyhow!("invalid Spotify pagination URL"))?;
+                    validate_next(&self.base, &expected_path, next)
+                })
+                .transpose()?;
+            if !from_cache && let Some(cache) = &self.checkpoint {
+                cache.record(key, &value)?;
+            }
             items.extend(page.items);
-            match page.next {
-                Some(next) => {
-                    url = validate_next(
-                        &self.base,
-                        &expected_path,
-                        Url::parse(&next)
-                            .map_err(|_| anyhow::anyhow!("invalid Spotify pagination URL"))?,
-                    )?
-                }
+            match next {
+                Some(next) => url = next,
                 None => return Ok(items),
             }
         }
@@ -251,84 +273,91 @@ impl Spotify {
         self.pages("me/playlists", &[], None)
     }
 
-    pub fn snapshot(&mut self, source: &Account, follow_users: &[String]) -> Result<Snapshot> {
-        let mut snapshot = Snapshot::default();
-        let mut entries = Vec::new();
-        for (kind, path) in [
-            ("track", "me/tracks"),
-            ("album", "me/albums"),
-            ("episode", "me/episodes"),
-            ("show", "me/shows"),
-            ("audiobook", "me/audiobooks"),
-        ] {
-            let items: Vec<Value> = self.pages(path, &[], None)?;
-            for item in items.iter().rev() {
-                entries.extend(saved_entry(item, kind, &mut snapshot.warnings)?);
-            }
-        }
-        let artists: Vec<Value> =
-            self.pages("me/following", &[("type", "artist")], Some("artists"))?;
-        for artist in artists {
-            entries.extend(saved_entry(&artist, "artist", &mut snapshot.warnings)?);
-        }
-        for user in follow_users {
-            ensure!(valid_user_id(user), "invalid Spotify user ID: {user:?}");
-            entries.push(Entry::new(format!("spotify:user:{user}"), None)?);
-        }
+    fn followed_artists(&mut self) -> Result<Vec<Value>> {
+        self.pages("me/following", &[("type", "artist")], Some("artists"))
+    }
 
-        let mut seen = HashSet::new();
-        for summary in self.playlists()?.into_iter().rev() {
-            if !seen.insert(summary.id.clone()) {
-                continue;
-            }
-            ensure!(valid_catalog_id(&summary.id), "invalid source playlist ID");
-            if !summary.owned_by(source) {
-                entries.push(Entry::new(
-                    format!("spotify:playlist:{}", summary.id),
-                    None,
-                )?);
-                if summary.collaborative {
-                    snapshot.warnings.push(format!(
-                        "following collaborative playlist {:?} by reference; access and collaborator roles are not copied",
-                        summary.name
-                    ));
-                }
-                continue;
-            }
-            let items = match self.read_items(&summary.id) {
-                Ok(items) => items,
-                Err(error)
-                    if has_status(&error, &[StatusCode::FORBIDDEN, StatusCode::NOT_FOUND]) =>
-                {
-                    snapshot.warnings.push(format!(
-                        "cannot read owned playlist {:?}: {error}",
-                        summary.name
-                    ));
-                    continue;
-                }
-                Err(error) => return Err(error),
+    fn playlist_rows(&mut self, id: &str) -> Result<Vec<Value>> {
+        self.pages(&playlist_path(id, "/items")?, PLAYLIST_PARAMS, None)
+    }
+
+    pub fn resumable_source_export(
+        &mut self,
+        source: &Account,
+        path: &Path,
+    ) -> Result<SourceExport> {
+        self.checkpoint = Some(ExportCheckpoint::open(path, source)?);
+        let result = self.collect_source(source, true).and_then(|export| {
+            export.write_new(path)?;
+            Ok(export)
+        });
+        self.checkpoint = None;
+        result
+    }
+
+    fn collect_source(
+        &mut self,
+        source: &Account,
+        include_followed_items: bool,
+    ) -> Result<SourceExport> {
+        let mut library = BTreeMap::new();
+        for &(_, path, key) in SAVED_COLLECTIONS {
+            library.insert(key.to_owned(), self.pages(path, &[], None)?);
+        }
+        let followed_artists = self.followed_artists()?;
+        let mut playlists = Vec::new();
+        let rows: Vec<Value> = self.pages("me/playlists", &[], None)?;
+        for playlist in rows {
+            let summary =
+                PlaylistSummary::deserialize(&playlist).context("read playlist metadata")?;
+            let (items, items_http_status) = if include_followed_items || summary.owned_by(source) {
+                self.collect_playlist_rows(&summary.id)?
+            } else {
+                (None, None)
             };
-            let total = items.len();
-            let items: Vec<_> = items.into_iter().flatten().collect();
-            if items.len() < total {
-                snapshot.warnings.push(format!(
-                    "playlist {:?} ({}): skipped {} local, unavailable, or unsupported item(s)",
-                    summary.name,
-                    summary.id,
-                    total - items.len()
-                ));
-            }
-            snapshot.playlists.push(Playlist {
-                id: summary.id,
-                name: summary.name,
-                description: summary.description,
-                public: summary.public.unwrap_or(false),
-                collaborative: summary.collaborative && summary.public != Some(true),
+            playlists.push(ExportPlaylist {
+                playlist,
                 items,
+                items_http_status,
             });
         }
-        snapshot.library = library_order(entries);
-        Ok(snapshot)
+        Ok(SourceExport {
+            version: 1,
+            exported_at: chrono::DateTime::<chrono::Utc>::from(SystemTime::now()).to_rfc3339(),
+            source: source.clone(),
+            library,
+            followed_artists,
+            playlists,
+        })
+    }
+
+    fn collect_playlist_rows(&mut self, id: &str) -> Result<(Option<Vec<Value>>, Option<u16>)> {
+        let unavailable_key = format!("unavailable playlist {id}");
+        if let Some(cache) = &self.checkpoint
+            && let Some(status) = cache.get(&unavailable_key)?
+        {
+            return Ok((None, Some(status)));
+        }
+        match self.playlist_rows(id) {
+            Ok(items) => Ok((Some(items), None)),
+            Err(error) => {
+                if let Some(http) = error.downcast_ref::<HttpError>()
+                    && matches!(http.status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)
+                {
+                    let status = http.status.as_u16();
+                    if let Some(cache) = &self.checkpoint {
+                        cache.record(&unavailable_key, &status)?;
+                    }
+                    return Ok((None, Some(status)));
+                }
+                Err(error).with_context(|| format!("read source playlist {id}"))
+            }
+        }
+    }
+
+    pub fn snapshot(&mut self, source: &Account, follow_users: &[String]) -> Result<Snapshot> {
+        self.collect_source(source, false)?
+            .migration_snapshot(follow_users)
     }
 
     /// Preflight supplied covers before any destination writes.
@@ -365,6 +394,86 @@ impl Spotify {
                 .insert(playlist.id.clone(), STANDARD.encode(raw));
         }
         Ok(())
+    }
+}
+
+impl SourceExport {
+    pub fn migration_snapshot(mut self, follow_users: &[String]) -> Result<Snapshot> {
+        let mut snapshot = Snapshot::default();
+        let mut entries = Vec::new();
+        for &(kind, _, key) in SAVED_COLLECTIONS {
+            let items = self
+                .library
+                .remove(key)
+                .with_context(|| format!("source snapshot missing {key}"))?;
+            for item in items.iter().rev() {
+                entries.extend(saved_entry(item, kind, &mut snapshot.warnings)?);
+            }
+        }
+        for artist in self.followed_artists {
+            entries.extend(saved_entry(&artist, "artist", &mut snapshot.warnings)?);
+        }
+        for user in follow_users {
+            ensure!(valid_user_id(user), "invalid Spotify user ID: {user:?}");
+            entries.push(Entry::new(format!("spotify:user:{user}"), None)?);
+        }
+
+        let mut seen = HashSet::new();
+        for ExportPlaylist {
+            playlist,
+            items,
+            items_http_status,
+        } in self.playlists.into_iter().rev()
+        {
+            let summary: PlaylistSummary =
+                serde_json::from_value(playlist).context("read playlist metadata")?;
+            if !seen.insert(summary.id.clone()) {
+                continue;
+            }
+            ensure!(valid_catalog_id(&summary.id), "invalid source playlist ID");
+            if !summary.owned_by(&self.source) {
+                entries.push(Entry::new(
+                    format!("spotify:playlist:{}", summary.id),
+                    None,
+                )?);
+                if summary.collaborative {
+                    snapshot.warnings.push(format!(
+                        "following collaborative playlist {:?} by reference; access and collaborator roles are not copied",
+                        summary.name
+                    ));
+                }
+                continue;
+            }
+            let Some(items) = items else {
+                let status =
+                    items_http_status.context("source snapshot missing owned playlist contents")?;
+                snapshot.warnings.push(format!(
+                    "cannot read owned playlist {:?} ({}): HTTP {status}",
+                    summary.name, summary.id
+                ));
+                continue;
+            };
+            let total = items.len();
+            let items: Vec<_> = items.iter().filter_map(playlist_item).collect();
+            if items.len() < total {
+                snapshot.warnings.push(format!(
+                    "playlist {:?} ({}): skipped {} local, unavailable, or unsupported item(s)",
+                    summary.name,
+                    summary.id,
+                    total - items.len()
+                ));
+            }
+            snapshot.playlists.push(Playlist {
+                id: summary.id,
+                name: summary.name,
+                description: summary.description,
+                public: summary.public.unwrap_or(false),
+                collaborative: summary.collaborative && summary.public != Some(true),
+                items,
+            });
+        }
+        snapshot.library = library_order(entries);
+        Ok(snapshot)
     }
 }
 
@@ -516,7 +625,7 @@ impl Destination for Spotify {
     }
 
     fn read_items(&mut self, id: &str) -> Result<Vec<Option<String>>> {
-        let items: Vec<Value> = self.pages(&playlist_path(id, "/items")?, PLAYLIST_PARAMS, None)?;
+        let items = self.playlist_rows(id)?;
         Ok(items.iter().map(playlist_item).collect())
     }
 

@@ -48,6 +48,14 @@ pub struct Journal {
     state: State,
 }
 
+pub(crate) fn create_private_dir(directory: &Path) -> std::io::Result<()> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(directory)
+}
+
 impl Journal {
     pub fn open_existing(directory: &Path, source: &str, destination: &str) -> Result<Self> {
         Self::open_inner(directory, source, destination, true)
@@ -64,13 +72,7 @@ impl Journal {
         require_existing: bool,
     ) -> Result<Self> {
         crate::migrate::check_accounts(source, destination)?;
-        let mut builder = DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        builder.mode(0o700);
-        builder
-            .create(directory)
-            .context("create migration state directory")?;
+        create_private_dir(directory).context("create migration state directory")?;
         let mut lock_options = OpenOptions::new();
         lock_options.create(true).truncate(false).write(true);
         #[cfg(unix)]

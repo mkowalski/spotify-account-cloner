@@ -1,6 +1,65 @@
 use std::process::Command;
 
 #[test]
+fn export_and_apply_can_be_combined() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_spotify-migrate"))
+        .args([
+            "--client-id",
+            "",
+            "--export-source",
+            "snapshot.json",
+            "--apply",
+            "--state-dir",
+        ])
+        .arg(directory.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("provide a Spotify app client ID"));
+}
+
+#[test]
+fn existing_export_is_rejected_before_authorization() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    std::fs::write(&path, "keep this").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_spotify-migrate"))
+        .args(["--client-id", "fixture", "--export-source"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("already exists") && !stderr.contains("accounts.spotify.com"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "keep this");
+}
+
+#[test]
+fn apply_preflight_failure_still_gets_a_run_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_spotify-migrate"))
+        .args(["--client-id", "", "--apply", "--state-dir"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let paths: Vec<_> = std::fs::read_dir(dir.path().join("audit"))
+        .unwrap()
+        .collect();
+    assert_eq!(paths.len(), 1);
+    let journal =
+        std::fs::read_to_string(paths.into_iter().next().unwrap().unwrap().path()).unwrap();
+    let events: Vec<serde_json::Value> = journal
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events[0]["event"], "run_started");
+    assert_eq!(events[1]["event"], "run_failed");
+    assert!(!dir.path().join("state.json").exists());
+}
+
+#[test]
 fn help_describes_preview_and_explicit_writes() {
     let output = Command::new(env!("CARGO_BIN_EXE_spotify-migrate"))
         .arg("--help")

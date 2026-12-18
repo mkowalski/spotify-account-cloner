@@ -52,6 +52,38 @@ The public API cannot recreate the playlist folder tree, pins, exact library UI 
 
 Listening and search history, recommendations, Wrapped, podcast progress, hidden items, queue, downloads, purchases/entitlements, profile and account settings, billing, subscriptions, and social followers have no supported bulk transfer. For an archive of what Spotify can export, see [Download your data](https://support.spotify.com/us/article/understanding-your-data/). The archive does not give the Web API a way to import that data.
 
+## Export the source library
+
+```sh
+cargo run --locked -- --export-source "$HOME/spotify-source.json"
+```
+
+Without `--apply`, sign into the source account only. This command reads Spotify without changing either account or opening the migration journal. It refuses to overwrite a completed export.
+
+For a migration with an export and audit in the same invocation, use:
+
+```sh
+cargo run --locked -- --apply --export-source "$HOME/spotify-source.json"
+```
+
+Apply uses the exported data instead of reading the source library again. If the file already exists, apply verifies that it belongs to the source account you sign into and uses that snapshot. Use a new filename when you want a fresh inventory.
+
+**If Spotify reaches a quota:** wait for the reported `Retry-After`, then rerun the same command with the **same export path** (and the same migration state directory for `--apply`). The private `<export-file>.partial/` directory holds completed API pages, so the export continues without re-fetching them. A completed JSON file is published only when collection finishes. Keep your source library unchanged across retries so the saved pages and the new pages describe the same library. After checking the completed export, you can remove its `.partial/` directory.
+
+The versioned export contains the source account identity, export time, liked tracks, saved albums, podcast episodes and shows, saved audiobooks, followed artists, and all playlists listed by Spotify. It keeps Spotify’s item metadata and timestamps where returned, including playlist item order, duplicates and null rows. A playlist with `items: null` and `items_http_status` was listed but its contents could not be read; an empty playlist has `items: []`. The export covers the library visible to Spotify’s Web API, not the additional personal data in Spotify’s privacy export.
+
+## Check what happened on an apply run
+
+Each `--apply` invocation prints the path to its own JSON Lines file under `.spotify-migrate/audit/` (or `<state-dir>/audit/`). Each line is an independent JSON object with an `at` timestamp, an `event` name, and `details`. For example:
+
+```sh
+jq -c 'select(.event == "library_item") | .details' .spotify-migrate/audit/run-XXXXXX.jsonl
+```
+
+Use the actual filename printed by the CLI. The audit records the account pair and candidate inventory, save outcomes (`already_present`, `added`, `rejected`, or `unconfirmed`), staging and playlist progress, acknowledged append batches, and the run’s final outcome. Playlist appends list the URIs and offset, including repeated tracks. An attempted write without an acknowledgement is not proof of success or failure. If the process is killed, the last line may be incomplete and there may be no final event; use the same journal to resume.
+
+The files are local and private; they may contain account IDs, playlist names and listening preferences. Keep them outside shared folders and version control. `state.json` remains the recovery journal, and audits do not reconstruct earlier runs.
+
 ## Restarting after an interruption
 
 When ready to retry, use `--apply` with the same account pair and state directory. For an owned playlist, the CLI follows this path:

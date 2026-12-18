@@ -394,6 +394,181 @@ fn inventory_reads_all_transferable_collections_and_keeps_follows_by_reference()
 }
 
 #[test]
+fn source_export_keeps_metadata_order_and_marks_unreadable_playlists() {
+    let (mut api, thread) = mock(|server, _| {
+        for path in ["tracks", "albums", "episodes", "shows", "audiobooks"] {
+            let items = if path == "tracks" {
+                json!([{"added_at":"2022-02-01T00:00:00Z","track":{"uri":"spotify:track:Track","name":"Title"}}])
+            } else {
+                json!([])
+            };
+            reply(
+                expect(server, "GET", &format!("/v1/me/{path}?limit=50")),
+                json!({"items":items}),
+            );
+        }
+        reply(
+            expect(server, "GET", "/v1/me/following?limit=50&type=artist"),
+            json!({"artists":{"items":[{"uri":"spotify:artist:Artist","name":"Band"}]}}),
+        );
+        reply(
+            expect(server, "GET", "/v1/me/playlists?limit=50"),
+            json!({"items":[
+                {"id":"Followed","name":"Followed list","owner":{"id":"friend"}},
+                {"id":"Unavailable","name":"Spotify Mix","owner":{"id":"spotify"}}
+            ]}),
+        );
+        let rows = json!([{"item":{"uri":"spotify:track:Track"}},{"item":null},{"item":{"uri":"spotify:track:Track"}}]);
+        reply(
+            expect(
+                server,
+                "GET",
+                "/v1/playlists/Followed/items?limit=50&additional_types=episode",
+            ),
+            json!({"items":rows}),
+        );
+        expect(
+            server,
+            "GET",
+            "/v1/playlists/Unavailable/items?limit=50&additional_types=episode",
+        )
+        .respond(Response::empty(404))
+        .unwrap();
+    });
+    let account = Account {
+        account_id: "source".into(),
+        id: "legacy".into(),
+        display_name: None,
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("snapshot.json");
+    let export = api.resumable_source_export(&account, &path).unwrap();
+    assert!(export.write_new(&path).is_err());
+    let data: Value = serde_json::from_reader(std::fs::File::open(&path).unwrap()).unwrap();
+    assert_eq!(data["version"], 1);
+    assert_eq!(data["saved_tracks"][0]["added_at"], "2022-02-01T00:00:00Z");
+    assert_eq!(data["saved_tracks"][0]["track"]["name"], "Title");
+    assert_eq!(data["followed_artists"][0]["name"], "Band");
+    assert_eq!(data["playlists"][0]["playlist"]["id"], "Followed");
+    assert_eq!(
+        data["playlists"][0]["items"],
+        json!([
+            {"item":{"uri":"spotify:track:Track"}},{"item":null},{"item":{"uri":"spotify:track:Track"}}
+        ])
+    );
+    assert!(data["playlists"][1]["items"].is_null());
+    assert_eq!(data["playlists"][1]["items_http_status"], 404);
+    let snapshot = SourceExport::read(&path)
+        .unwrap()
+        .migration_snapshot(&[])
+        .unwrap();
+    assert_eq!(
+        snapshot.library,
+        [
+            "spotify:artist:Artist",
+            "spotify:playlist:Unavailable",
+            "spotify:playlist:Followed",
+            "spotify:track:Track"
+        ]
+    );
+    thread.join().unwrap();
+}
+
+#[test]
+fn export_reuses_successful_pages_after_a_quota_stop() {
+    let (mut api, thread) = mock(|server, base| {
+        reply(
+            expect(server, "GET", "/v1/me/tracks?limit=50"),
+            json!({
+                "items":[{"track":{"uri":"spotify:track:First"}}],
+                "next":format!("{base}/v1/me/tracks?offset=50")
+            }),
+        );
+        expect(server, "GET", "/v1/me/tracks?offset=50")
+            .respond(
+                Response::from_string(r#"{"error":{"reason":"QUOTA_EXCEEDED"}}"#)
+                    .with_status_code(429)
+                    .with_header(Header::from_bytes("Retry-After", "86400").unwrap()),
+            )
+            .unwrap();
+        reply(
+            expect(server, "GET", "/v1/me/tracks?offset=50"),
+            json!({
+                "items":[{"track":{"uri":"spotify:track:Second"}}]
+            }),
+        );
+        for path in ["albums", "episodes", "shows", "audiobooks"] {
+            reply(
+                expect(server, "GET", &format!("/v1/me/{path}?limit=50")),
+                json!({"items":[]}),
+            );
+        }
+        reply(
+            expect(server, "GET", "/v1/me/following?limit=50&type=artist"),
+            json!({"artists":{"items":[]}}),
+        );
+        reply(
+            expect(server, "GET", "/v1/me/playlists?limit=50"),
+            json!({"items":[]}),
+        );
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("snapshot.json");
+    let account = Account {
+        account_id: "source".into(),
+        id: "legacy".into(),
+        display_name: None,
+    };
+    let result = api.resumable_source_export(&account, &path);
+    assert!(format!("{:#}", result.err().unwrap()).contains("Retry-After: 86400 s"));
+    assert!(!path.exists());
+    let mut resumed = Spotify::new(
+        crate::oauth::http_client().unwrap(),
+        crate::oauth::test_session(),
+        api.base.clone(),
+    );
+    let export = resumed.resumable_source_export(&account, &path).unwrap();
+    assert_eq!(
+        export.library["saved_tracks"],
+        [
+            json!({"track":{"uri":"spotify:track:First"}}),
+            json!({"track":{"uri":"spotify:track:Second"}})
+        ]
+    );
+    let another = Account {
+        account_id: "different".into(),
+        ..account.clone()
+    };
+    assert!(
+        SourceExport::read(&path)
+            .unwrap()
+            .check_source(&another)
+            .is_err()
+    );
+    thread.join().unwrap();
+}
+
+#[test]
+fn export_checkpoints_are_locked_and_bound_to_one_source() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("snapshot.json");
+    let account = Account {
+        account_id: "source".into(),
+        id: "legacy".into(),
+        display_name: None,
+    };
+    let another = Account {
+        account_id: "different".into(),
+        ..account.clone()
+    };
+    let checkpoint = ExportCheckpoint::open(&path, &account).unwrap();
+    assert!(ExportCheckpoint::open(&path, &account).is_err());
+    drop(checkpoint);
+    assert!(ExportCheckpoint::open(&path, &another).is_err());
+    assert!(ExportCheckpoint::open(&path, &account).is_ok());
+}
+
+#[test]
 fn does_not_retry_ambiguous_playlist_creation() {
     let (mut api, thread) = mock(|server, _| {
         expect(server, "POST", "/v1/me/playlists")

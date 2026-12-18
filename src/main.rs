@@ -1,8 +1,11 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
+use serde_json::json;
 use spotify_migrate::{
+    audit::Audit,
+    export::{SourceExport, check_new_path},
     journal::Journal,
-    migrate::{Snapshot, apply, check_accounts, retry_pending_create},
+    migrate::{Snapshot, apply_audited, check_accounts, retry_pending_create},
     oauth::{authorize, http_client},
     spotify::{Account, READ_SCOPES, Spotify, WRITE_SCOPES, valid_user_id},
 };
@@ -29,6 +32,10 @@ struct Options {
     /// Only copy owned playlists, skipping library saves and recorded copies.
     #[arg(long, conflicts_with = "follow_user")]
     playlists_only: bool,
+
+    /// Export the source library to JSON; with --apply, create or reuse the snapshot.
+    #[arg(long, value_name = "FILE")]
+    export_source: Option<PathBuf>,
 
     /// Private local directory for the account-pair journal; reuse it on retries.
     #[arg(long, default_value = ".spotify-migrate")]
@@ -95,6 +102,25 @@ fn print_preview(snapshot: &Snapshot) {
 }
 
 fn run(options: Options) -> Result<ExitCode> {
+    let mut audit = if options.apply {
+        let (audit, path) = Audit::start(&options.state_dir)?;
+        eprintln!("Run audit: {}", path.display());
+        audit
+    } else {
+        Audit::default()
+    };
+    let result = run_with_audit(options, &mut audit);
+    if let Err(error) = &result {
+        // The CLI prints the full error chain; the audit records its safe
+        // contextual summary, without OAuth responses or callback URLs.
+        if let Err(audit_error) = audit.record("run_failed", json!({"error": error.to_string()})) {
+            eprintln!("Could not finalize run audit: {audit_error:#}");
+        }
+    }
+    result
+}
+
+fn run_with_audit(options: Options, audit: &mut Audit) -> Result<ExitCode> {
     ensure!(
         !options.client_id.trim().is_empty(),
         "provide a Spotify app client ID"
@@ -103,6 +129,20 @@ fn run(options: Options) -> Result<ExitCode> {
         !options.playlists_only || !options.apply || options.state_dir.join("state.json").is_file(),
         "existing migration state is required for --playlists-only --apply"
     );
+    let saved_export = match &options.export_source {
+        Some(path) if options.apply && path.symlink_metadata().is_ok() => {
+            Some(SourceExport::read(path)?)
+        }
+        Some(path) => {
+            check_new_path(path)?;
+            ensure!(
+                options.apply || (options.covers.is_none() && options.follow_user.is_empty()),
+                "--covers and --follow-user require --apply when exporting"
+            );
+            None
+        }
+        None => None,
+    };
     let client = http_client()?;
     let source_session = authorize(
         &client,
@@ -110,10 +150,29 @@ fn run(options: Options) -> Result<ExitCode> {
         options.port,
         "SOURCE",
         READ_SCOPES,
-    )?;
+    )
+    .context("authorize source account")?;
     let mut source = Spotify::personal(client.clone(), source_session);
     let source_account = source.account()?;
     identify("Source", &source_account);
+    let export = if let Some(path) = &options.export_source {
+        let snapshot = if let Some(snapshot) = saved_export {
+            snapshot.check_source(&source_account)?;
+            println!("Using existing source snapshot: {}", path.display());
+            snapshot
+        } else {
+            let snapshot = source.resumable_source_export(&source_account, path)?;
+            println!("Source snapshot written to {}", path.display());
+            snapshot
+        };
+        if !options.apply {
+            return Ok(ExitCode::SUCCESS);
+        }
+        audit.record("source_snapshot", json!({"path":path}))?;
+        Some(snapshot)
+    } else {
+        None
+    };
 
     let mut scopes = READ_SCOPES.to_vec();
     if options.apply {
@@ -128,15 +187,34 @@ fn run(options: Options) -> Result<ExitCode> {
         options.port,
         "DESTINATION",
         &scopes,
-    )?;
+    )
+    .context("authorize destination account")?;
     let mut destination = Spotify::personal(client, session);
     let destination_account = destination.account()?;
     identify("Destination", &destination_account);
+    audit.record(
+        "accounts_selected",
+        json!({
+            "source": source_account.account_id,
+            "destination": destination_account.account_id,
+        }),
+    )?;
     check_accounts(&source_account.account_id, &destination_account.account_id)?;
 
-    let mut snapshot = source.snapshot(&source_account, &options.follow_user)?;
+    let mut snapshot = match export {
+        Some(export) => export.migration_snapshot(&options.follow_user)?,
+        None => source.snapshot(&source_account, &options.follow_user)?,
+    };
     if options.playlists_only {
         select_playlists_only(&mut snapshot);
+    }
+    if options.apply {
+        let playlists: Vec<_> = snapshot.playlists.iter()
+            .map(|playlist| json!({"id": playlist.id, "name": playlist.name, "item_count": playlist.items.len()}))
+            .collect();
+        audit.record("source_inventory", json!({
+            "library": snapshot.library, "owned_playlists": playlists, "notices": snapshot.warnings
+        }))?;
     }
     if let Some(covers) = options.covers {
         destination.load_covers(&covers, &snapshot.playlists)?;
@@ -151,6 +229,7 @@ fn run(options: Options) -> Result<ExitCode> {
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
     if answer.trim() != "yes" {
+        audit.record("run_cancelled", json!({}))?;
         println!("Cancelled. No Spotify data was changed.");
         return Ok(ExitCode::SUCCESS);
     }
@@ -172,10 +251,20 @@ fn run(options: Options) -> Result<ExitCode> {
             snapshot.playlists.iter().any(|playlist| playlist.id == id),
             "source playlist {id:?} is not among the owned playlists available to copy"
         );
+        audit.record(
+            "playlist_creation_retry_requested",
+            json!({"source_id": id}),
+        )?;
         retry_pending_create(&id, &mut destination, &mut journal)?;
     }
-    let report = apply(&snapshot, &mut destination, &mut journal)?;
+    let report = apply_audited(&snapshot, &mut destination, &mut journal, audit)?;
     let warnings = report.warnings.len() + snapshot.warnings.len();
+    audit.record(
+        "run_completed",
+        json!({
+            "saved": report.saved, "copied": report.copied, "notice_count": warnings
+        }),
+    )?;
     println!(
         "Saved {} library items or follows and copied {} owned playlists. Notices: {warnings}.",
         report.saved, report.copied
